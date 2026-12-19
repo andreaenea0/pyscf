@@ -325,6 +325,104 @@ class KnownValues(unittest.TestCase):
         e = mol.DHF().kernel()
         self.assertAlmostEqual(e, -1.066122658859047, 12)
 
+    def test_get_jk_screening(self):
+        # Issue #3729: SSLL screening dropped contributions for hermi=0 batches
+        # and for Hermitian DMs with a nonzero SS block only.
+        mol = gto.M(atom='H 0 0 0; H 0 0 1', basis='sto-3g', verbose=0)
+        mf = scf.DHF(mol)
+        n = mol.nao_2c()
+
+        dm = numpy.zeros((3, 2*n, 2*n), dtype=complex)
+        dm[:, :n, :n] = 1
+        dm[[0, 2], 0, n+2] = 1
+        mf.screening = True
+        _, k_screen = mf.get_jk(dm=dm, hermi=0)
+        mf.screening = False
+        _, k_ref = mf.get_jk(dm=dm, hermi=0)
+        self.assertAlmostEqual(abs(k_screen[0] - k_screen[2]).max(), 0, 12)
+        self.assertAlmostEqual(abs(k_screen - k_ref).max(), 0, 12)
+
+        d = numpy.zeros((2*n, 2*n), dtype=complex)
+        d[n, n] = 1
+        mf.screening = True
+        j_screen, _ = mf.get_jk(dm=d)
+        mf.screening = False
+        j_ref, _ = mf.get_jk(dm=d)
+        self.assertAlmostEqual(abs(j_screen - j_ref).max(), 0, 12)
+
+        def _block_dm(kind, hermi):
+            d = numpy.zeros((2*n, 2*n), dtype=complex)
+            if kind == 'LL':
+                d[:n, :n] = 0.3
+            elif kind == 'SS':
+                d[n:, n:] = 0.3
+            elif kind == 'SL':
+                d[n:, :n] = 0.2 + 0.1j
+            else:
+                numpy.random.seed(1)
+                d = (numpy.random.random((2*n, 2*n)) +
+                     numpy.random.random((2*n, 2*n))*1j)
+            if hermi:
+                if kind == 'SL':
+                    d[:n, n:] = d[n:, :n].conj().T
+                else:
+                    d = d + d.conj().T
+            return d
+
+        def _check(dm, hermi, with_j, with_k):
+            mf.screening = True
+            j1, k1 = mf.get_jk(dm=dm, hermi=hermi, with_j=with_j, with_k=with_k)
+            mf.screening = False
+            j0, k0 = mf.get_jk(dm=dm, hermi=hermi, with_j=with_j, with_k=with_k)
+            if with_j:
+                self.assertAlmostEqual(abs(j1 - j0).max(), 0, 12)
+            if with_k:
+                self.assertAlmostEqual(abs(k1 - k0).max(), 0, 12)
+            if (not hermi) and isinstance(dm, numpy.ndarray) and dm.ndim == 3:
+                # Identical non-Hermitian DMs must give identical J/K
+                for i in range(1, dm.shape[0]):
+                    if with_j:
+                        self.assertAlmostEqual(abs(j1[0] - j1[i]).max(), 0, 12)
+                    if with_k:
+                        self.assertAlmostEqual(abs(k1[0] - k1[i]).max(), 0, 12)
+
+        for hermi in (0, 1):
+            for kind in ('LL', 'SS', 'SL', 'full'):
+                d1 = _block_dm(kind, hermi)
+                for nset in (1, 2, 3, 4):
+                    dm = d1 if nset == 1 else numpy.stack([d1] * nset)
+                    for with_j, with_k in ((True, True), (True, False), (False, True)):
+                        _check(dm, hermi, with_j, with_k)
+
+    def test_get_jk_gaunt_screening(self):
+        mol = gto.M(atom='O 0 0 0; H 0 0 1', basis='sto-3g', spin=1, verbose=0)
+        n = mol.nao_2c()
+        numpy.random.seed(2)
+        dm = (numpy.random.random((2*n, 2*n)) +
+              numpy.random.random((2*n, 2*n))*1j)
+        dm_h = dm + dm.conj().T
+        d_sl = numpy.zeros((2*n, 2*n), dtype=complex)
+        d_sl[n, n-1] = 1
+        d_ss = numpy.zeros((2*n, 2*n), dtype=complex)
+        d_ss[n+(n-1), n+(n-1)] = 1
+        d_ll = numpy.zeros((2*n, 2*n), dtype=complex)
+        d_ll[0, 0] = 1
+
+        for with_breit in (False, True):
+            mf = scf.DHF(mol)
+            mf.with_gaunt = not with_breit
+            mf.with_breit = with_breit
+            for hermi, cases in (
+                    (1, (dm_h, d_sl + d_sl.conj().T, numpy.stack([d_ss, d_ll]))),
+                    (0, (dm, d_sl, numpy.stack([d_ss, d_ll, dm])))):
+                for dm_i in cases:
+                    mf.screening = True
+                    j1, k1 = mf.get_jk(dm=dm_i, hermi=hermi)
+                    mf.screening = False
+                    j0, k0 = mf.get_jk(dm=dm_i, hermi=hermi)
+                    self.assertAlmostEqual(abs(j1 - j0).max(), 0, 10)
+                    self.assertAlmostEqual(abs(k1 - k0).max(), 0, 10)
+
     def test_he_with_gaunt(self):
         mol = gto.M(
             atom=[['He', (0.,0.,0.)]],

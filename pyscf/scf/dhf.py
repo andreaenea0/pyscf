@@ -638,7 +638,7 @@ employing the updated GWH rule from doi:10.1021/ja00480a005.''')
 
             opt_gaunt_lssl = _VHFOpt(mol, intor_prefix + 'ssp1sps2_spinor',
                                  'CVHFrkb_gaunt_lssl_prescreen', 'CVHFrkb_asym_q_cond',
-                                 'CVHFrkb_dm_cond',
+                                 'CVHFrkb_gaunt_lssl_dm_cond',
                                  direct_scf_tol=self.direct_scf_tol/c1**2)
 
             logger.timer(self, 'init_direct_scf_gaunt_breit', *cpu0)
@@ -1027,6 +1027,10 @@ def _call_veff_gaunt_breit(mol, dm, hermi=1, mf_opt=None, with_breit=False):
     vj = numpy.zeros((n_dm,n2c*2,n2c*2), dtype=numpy.complex128)
     vk = numpy.zeros((n_dm,n2c*2,n2c*2), dtype=numpy.complex128)
 
+    if opt_gaunt_lssl is not None:
+        # bindm passes 3 blocks/DM for hermi!=0 and 4 blocks/DM for hermi==0
+        opt_gaunt_lssl._lssl_hermi0 = (hermi == 0)
+
     if hermi != 0:
         jks = ('lk->s1ij', 'jk->s1il')
         vj_ls, vk_ls = _vhf.rdirect_mapdm(
@@ -1121,10 +1125,43 @@ class _VHFOpt(_vhf._VHFOpt):
         else:
             fdmcond = getattr(_vhf.libcvhf, self._dmcondname)
         nbas = mol.nbas
-        dm_cond = numpy.empty((n_dm*2, nbas, nbas))
+        if self._dmcondname == 'CVHFrkb_gaunt_lssl_dm_cond':
+            dm, nset = _canonical_gaunt_lssl_dms(self, dm)
+            n_dm = 4 * nset
+            dm_cond = numpy.empty((3*(1+nset), nbas, nbas))
+        else:
+            dm_cond = numpy.empty((n_dm*2, nbas, nbas))
         fdmcond(dm_cond.ctypes, dm.ctypes, ctypes.c_int(n_dm),
                 ao_loc.ctypes, mol._atm.ctypes, ctypes.c_int(mol.natm),
                 mol._bas.ctypes, ctypes.c_int(nbas), mol._env.ctypes)
         self.dm_cond = dm_cond
+        if self._dmcondname == 'CVHFrkbssll_dm_cond':
+            # n_dm counts LL/SS/SL/LS blocks. Screening uses ngrids as nset.
+            self._this.ngrids = n_dm // 4
+        elif self._dmcondname == 'CVHFrkb_gaunt_lssl_dm_cond':
+            self._this.ngrids = n_dm // 4
+
+
+def _canonical_gaunt_lssl_dms(opt, dm):
+    '''Pack LSSL screening DMs as LL, SS, LS, SL blocks.'''
+    if dm.ndim == 2:
+        dm = dm[numpy.newaxis]
+    n_blocks = len(dm)
+    hermi0 = getattr(opt, '_lssl_hermi0', None)
+    if hermi0 is None:
+        hermi0 = (n_blocks % 4 == 0 and n_blocks % 3 != 0)
+    if hermi0:
+        nset = n_blocks // 4
+        dmsl = dm[:nset]
+        dmls = dm[nset:2*nset]
+        dmll = dm[2*nset:3*nset]
+        dmss = dm[3*nset:]
+    else:
+        nset = n_blocks // 3
+        dmls = dm[:nset]
+        dmll = dm[nset:2*nset]
+        dmss = dm[2*nset:]
+        dmsl = dmls.transpose(0,2,1).conj()
+    return numpy.vstack([dmll, dmss, dmls, dmsl]), nset
 
 _kramers_pair_sort_ao_idx = spinor.kramers.pair_sort_ao_idx
